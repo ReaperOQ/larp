@@ -795,12 +795,13 @@ pub struct Device {
     hub: *const Hub,
     index: usize,
     info: DeviceInfo,
+    trigger_info: DeviceInfo,
 }
 
 /// What a device says about itself. The title reads `id` (+0x20); the rest
 /// follows the public layout and is zero where we have nothing to say.
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 #[allow(dead_code)] // read by title code
 struct DeviceInfo {
     size: u32,
@@ -832,7 +833,7 @@ fn kind(index: usize) -> u32 {
 }
 
 impl Device {
-    fn new(index: usize, sdl_trigger_rumble: bool) -> Device {
+    fn new(index: usize, native_dualsense_triggers: bool) -> Device {
         let mut id = [0; 32];
         id[..4].copy_from_slice(b"larp");
         id[31] = index as u8 + 1;
@@ -841,10 +842,8 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // These flags stay fixed across hotplug. SDL checks the connected
-            // pad's capability before sending any trigger rumble.
             rumble_motors: if index < PADS {
-                if playstation::hooks_enabled() || sdl_trigger_rumble {
+                if native_dualsense_triggers {
                     0xF
                 } else {
                     0x3
@@ -859,6 +858,19 @@ impl Device {
             hub: std::ptr::null(),
             index,
             info,
+            trigger_info: DeviceInfo {
+                rumble_motors: 0xF,
+                ..info
+            },
+        }
+    }
+
+    fn info_for_trigger_slot(&self, slot: Option<usize>) -> &DeviceInfo {
+        // The title may retain either pointer. Both snapshots are immutable.
+        if self.index < PADS && slot == Some(self.index) {
+            &self.trigger_info
+        } else {
+            &self.info
         }
     }
 
@@ -866,13 +878,6 @@ impl Device {
         // SAFETY: set by `Hub::new`; hubs are never freed.
         unsafe { &*self.hub }
     }
-}
-
-#[test]
-fn xbox_sdl_pads_advertise_trigger_motors() {
-    assert_eq!(Device::new(0, true).info.rumble_motors, 0xF);
-    assert_eq!(Device::new(FALLBACK, true).info.rumble_motors, 0);
-    assert_eq!(Device::new(KEYBOARD, true).info.rumble_motors, 0);
 }
 
 #[derive(PartialEq)]
@@ -988,6 +993,7 @@ struct State {
 pub struct Hub {
     object: Object,
     devices: [Device; DEVICES],
+    uses_sdl: bool,
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
@@ -1020,13 +1026,15 @@ fn now() -> u64 {
 }
 
 impl Hub {
-    fn new(source: Box<dyn Source>, sdl_trigger_rumble: bool) -> &'static Hub {
+    fn new(source: Box<dyn Source>, uses_sdl: bool) -> &'static Hub {
+        let native_dualsense_triggers = !uses_sdl && playstation::hooks_enabled();
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
                 hub: std::ptr::null(),
             },
-            devices: std::array::from_fn(|index| Device::new(index, sdl_trigger_rumble)),
+            devices: std::array::from_fn(|index| Device::new(index, native_dualsense_triggers)),
+            uses_sdl,
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
             source: Mutex::new(source),
@@ -1051,8 +1059,8 @@ impl Hub {
     }
 
     /// A hub over the host's input, polled from now on.
-    fn start(source: Box<dyn Source>, sdl_trigger_rumble: bool) -> &'static Hub {
-        let hub = Hub::new(source, sdl_trigger_rumble);
+    fn start(source: Box<dyn Source>, uses_sdl: bool) -> &'static Hub {
+        let hub = Hub::new(source, uses_sdl);
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
         hub.poll();
@@ -1251,7 +1259,7 @@ impl State {
 /// way. Only SDL can deliver the Xbox trigger effects.
 fn host() -> (Box<dyn Source>, bool) {
     match sdl::start() {
-        Ok(sdl) => (sdl, xbox_triggers::hook_ready()),
+        Ok(sdl) => (sdl, true),
         Err(why) => {
             let hid = playstation::mode() != playstation::Mode::Off;
             tracing::warn!("{}", no_sdl_note(hid, &why));
@@ -1287,8 +1295,8 @@ fn no_sdl_note_names_the_hid_pads_only_when_they_are_read() {
 }
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| {
-    let (source, sdl_trigger_rumble) = host();
-    Hub::start(script::wrap(source), sdl_trigger_rumble)
+    let (source, uses_sdl) = host();
+    Hub::start(script::wrap(source), uses_sdl)
 });
 
 type This = *const Object;
@@ -1690,7 +1698,13 @@ static INPUT: Table<22> = Table([
 
 extern "system" fn device_info(this: *const Device) -> *const DeviceInfo {
     // SAFETY: one of our devices.
-    unsafe { &(*this).info }
+    let device = unsafe { &*this };
+    let slot = if device.index < PADS && device.hub().uses_sdl {
+        lock(&xbox_triggers::EFFECTS).slot()
+    } else {
+        None
+    };
+    device.info_for_trigger_slot(slot)
 }
 extern "system" fn device_status(this: *const Device) -> u32 {
     // SAFETY: one of our devices.
