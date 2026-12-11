@@ -16,7 +16,7 @@ pub(super) static HOOK_READY: AtomicBool = AtomicBool::new(false);
 /// A launcher override can disable the capture hook. Without it the menu can enable output live.
 #[cfg(windows)]
 pub(super) fn can_install() -> bool {
-    *START_ENABLED || std::env::var_os(ENV).is_none_or(|v| v.is_empty())
+    *START_ENABLED || !crate::settings::env_chooses(std::env::var_os(ENV).as_deref())
 }
 
 pub(super) fn hook_ready() -> bool {

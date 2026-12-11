@@ -695,6 +695,11 @@ pub(super) fn set_heap(mb: u32) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn xbox_trigger_effects_are_live() {
+        assert!(live_now(&STARTS[start("xbox_trigger_effects").unwrap()]));
+    }
+
     /// An empty or blank variable chooses nothing, as its readers take it:
     /// the menu's choice is used at the start and the row is not shown as
     /// fixed by the environment.
